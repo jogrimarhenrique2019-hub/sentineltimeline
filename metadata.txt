@@ -1,0 +1,19 @@
+[general]
+name=Sentinel Timeline
+qgisMinimumVersion=3.34
+qgisMaximumVersion=3.99
+description=Search, explore over time, and download Sentinel-2 imagery from Earth Search or Copernicus Data Space.
+about=Sentinel Timeline queries Sentinel-2 STAC catalogues for an area and date range, organizes scenes chronologically, and creates natural-color, false-color, NDVI, individual-band, and analysis products. Earth Search works without registration; protected Copernicus Data Space operations use OAuth2 credentials stored through QGIS authentication.
+version=0.6.1
+author=Jogrimar Henrique
+email=jogrimarhenrique2019@gmail.com
+repository=https://github.com/jogrimarhenrique2019-hub/sentineltimeline
+homepage=https://github.com/jogrimarhenrique2019-hub/sentineltimeline
+tracker=https://github.com/jogrimarhenrique2019-hub/sentineltimeline/issues
+category=Raster
+tags=sentinel-2,earth-search,copernicus,stac,ndvi,raster,timeline
+icon=resources/icon.png
+experimental=False
+deprecated=False
+hasProcessingProvider=False
+changelog=0.6.1 - Added an optional project-support dialog with future PIX configuration, contact, and GitHub links; hardened STAC requests, cache and filesystem paths, Earth Search COG access, partial-file cleanup, cancellation, output-collision handling, and NDVI nodata handling; made credential testing asynchronous; added safe packaging checks; updated metadata, documentation, and licensing. Verified with 206 passing tests, at least 80% coverage across api/core/providers/tasks, QGIS 3.34.11 UI smoke checks, and a validated release ZIP.
