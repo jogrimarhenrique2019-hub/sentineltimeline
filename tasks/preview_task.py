@@ -11,7 +11,9 @@ class PreviewTask(SentinelTask):
     def __init__(self, client: Any, *args: Any, **kwargs: Any) -> None:
         task_options = {
             key: kwargs.pop(key)
-            for key in ("tracker", "request_id", "on_success", "on_error")
+            for key in (
+                "tracker", "request_id", "on_success", "on_error", "on_discard",
+            )
             if key in kwargs
         }
         super().__init__("Gerar pré-visualização Sentinel-2", **task_options)

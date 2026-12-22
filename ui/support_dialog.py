@@ -34,7 +34,7 @@ class SupportDialog(QDialog):
         self.pix_key_label = QLabel(f"Chave PIX: {pix_value}")
         self.pix_key_label.setWordWrap(True)
         self.pix_key_label.setTextInteractionFlags(
-            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard)
         pix_layout.addWidget(self.pix_key_label)
 
         self.copy_pix_button = QPushButton("Copiar chave PIX")
@@ -50,14 +50,14 @@ class SupportDialog(QDialog):
         contact_layout = QVBoxLayout(contact_group)
         contact_email = QLabel(CONTACT_EMAIL)
         contact_email.setTextInteractionFlags(
-            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard)
         contact_layout.addWidget(contact_email)
         self.contact_button = QPushButton("Entrar em contato")
         self.contact_button.setAutoDefault(False)
         self.contact_button.clicked.connect(self._open_contact)
         contact_layout.addWidget(self.contact_button)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)

@@ -26,6 +26,9 @@ except ImportError:  # Base mínima para testes sem QGIS.
             self._progress = progress
 
 
+_CAN_CANCEL = getattr(QgsTask, "Flag", QgsTask).CanCancel
+
+
 class TaskCancelled(RuntimeError):
     """Interrupção cooperativa solicitada pelo usuário."""
 
@@ -68,14 +71,16 @@ class SentinelTask(QgsTask):
         request_id: int | None = None,
         on_success: Callable[[Any], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
+        on_discard: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(description, QgsTask.CanCancel)
+        super().__init__(description, _CAN_CANCEL)
         self.tracker = tracker
         self.request_id = request_id if request_id is not None else (
             tracker.next() if tracker is not None else 0
         )
         self.on_success = on_success
         self.on_error = on_error
+        self.on_discard = on_discard
         self.result: Any = None
         self.error: BaseException | None = None
 
@@ -108,6 +113,8 @@ class SentinelTask(QgsTask):
         """Chamado pelo QGIS na thread principal; callbacks nunca rodam obsoletos."""
 
         if not self._is_publishable():
+            if self.on_discard is not None:
+                self.on_discard()
             return
         if successful and self.error is None:
             if self.on_success is not None:

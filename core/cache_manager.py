@@ -10,12 +10,14 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 
 class CacheManager:
     INDEX_NAME = "index.json"
+    WORK_PREFIX = ".work-"
     _SUFFIX_PATTERN = re.compile(r"\.[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
     def __init__(self, directory: str | os.PathLike[str], max_size_mb: float = 512):
@@ -143,7 +145,7 @@ class CacheManager:
             if old and old.get("file") != name:
                 old_path = self._entry_path(key, old)
                 if old_path is not None:
-                    old_path.unlink(missing_ok=True)
+                    self._try_unlink(old_path)
             now = time.time()
             self._index[key] = {
                 "file": name, "size": len(data), "accessed": now, "created": now
@@ -224,22 +226,57 @@ class CacheManager:
     def size_bytes(self) -> int:
         return sum(int(entry.get("size", 0)) for entry in self._index.values())
 
-    def _evict(self) -> None:
-        while self.size_bytes > self.max_size_bytes and self._index:
-            key = min(self._index, key=lambda item: self._index[item].get("accessed", 0))
-            entry = self._index.pop(key)
-            path = self._entry_path(key, entry)
-            if path is not None:
-                path.unlink(missing_ok=True)
+    @staticmethod
+    def _try_unlink(path: Path) -> bool:
+        """Delete a file; on Windows it may still be open as a map layer."""
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            return False
+        return True
 
-    def clear(self) -> None:
+    def _evict(self) -> None:
+        oldest_first = sorted(
+            self._index, key=lambda item: self._index[item].get("accessed", 0))
+        for key in oldest_first:
+            if self.size_bytes <= self.max_size_bytes:
+                return
+            path = self._entry_path(key, self._index[key])
+            if path is None or self._try_unlink(path):
+                del self._index[key]
+
+    def set_max_size(self, max_size_mb: float) -> None:
+        """Apply a new limit immediately."""
         with self._lock:
-            for key, entry in self._index.items():
-                path = self._entry_path(key, entry)
-                if path is not None:
-                    path.unlink(missing_ok=True)
-            self._index.clear()
+            self.max_size_bytes = max(0, int(max_size_mb * 1024 * 1024))
+            self._evict()
             self._save_index()
+
+    def temporary_path(self, suffix: str) -> Path:
+        """Return an unused name for work in progress inside the cache."""
+        return self.directory / f"{self.WORK_PREFIX}{uuid.uuid4().hex}{suffix}"
+
+    def remove_leftovers(self, min_age_seconds: float = 0) -> None:
+        """Delete work files abandoned by interrupted operations."""
+        limit = time.time() - min_age_seconds
+        for pattern in (f"{self.WORK_PREFIX}*", ".*.preview.tif", ".cache-*"):
+            for path in self.directory.glob(pattern):
+                try:
+                    if path.is_file() and path.stat().st_mtime <= limit:
+                        path.unlink()
+                except OSError:
+                    continue
+
+    def clear(self) -> int:
+        """Empty the cache and return how many files are still in use."""
+        with self._lock:
+            for key, entry in list(self._index.items()):
+                path = self._entry_path(key, entry)
+                if path is None or self._try_unlink(path):
+                    del self._index[key]
+            self.remove_leftovers()
+            self._save_index()
+            return len(self._index)
 
     def close(self) -> None:
         with self._lock:

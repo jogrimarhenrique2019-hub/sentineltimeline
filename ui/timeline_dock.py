@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from qgis.PyQt.QtCore import QDate, QSettings, Qt, QTimer, QUrl, pyqtSignal
+from qgis.PyQt.QtCore import QDate, QLocale, QSettings, Qt, QTimer, QUrl, pyqtSignal
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDockWidget,
@@ -26,13 +26,13 @@ class ResultsTable(QTableWidget):
     def __init__(self, parent=None):
         super().__init__(0, 3, parent)
         self.setHorizontalHeaderLabels(["Data", "Nuvens", "Fonte"])
-        self.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.verticalHeader().hide()
-        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.currentCellChanged.connect(
             lambda row, _column, _old_row, _old_column:
             self.currentRowChanged.emit(row))
@@ -46,7 +46,7 @@ class ResultsTable(QTableWidget):
         for column, value in enumerate((acquired, cloud, provider)):
             item = QTableWidgetItem(str(value))
             if column == 1:
-                item.setTextAlignment(Qt.AlignCenter)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.setItem(row, column, item)
 
     def setCurrentRow(self, row):
@@ -78,6 +78,7 @@ class TimelineDock(QDockWidget):
     analysis_download_requested = pyqtSignal(str)
     zonal_statistics_requested = pyqtSignal(str)
     date_overlay_changed = pyqtSignal(bool)
+    ndvi_chart_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__("Sentinel Timeline", parent)
@@ -110,7 +111,7 @@ class TimelineDock(QDockWidget):
         timeline_outer.setContentsMargins(0, 0, 0, 0)
         timeline_scroll = QScrollArea()
         timeline_scroll.setWidgetResizable(True)
-        timeline_scroll.setFrameShape(QFrame.NoFrame)
+        timeline_scroll.setFrameShape(QFrame.Shape.NoFrame)
         timeline_content = QWidget()
         layout = QVBoxLayout(timeline_content)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -145,7 +146,7 @@ class TimelineDock(QDockWidget):
             (self.copernicus_radio, "Requer credenciais"),
         ):
             card = QFrame()
-            card.setFrameShape(QFrame.StyledPanel)
+            card.setFrameShape(QFrame.Shape.StyledPanel)
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(8, 5, 8, 5)
             card_layout.addWidget(radio)
@@ -186,11 +187,18 @@ class TimelineDock(QDockWidget):
         form.addRow("Data inicial", self.start_date)
         form.addRow("Data final", self.end_date)
         form.addRow("Máximo de nuvens", self.cloud_limit)
+        self.area_cloud = self._remembered_checkbox(
+            "Medir a nuvem só dentro da área", "area_cloud", True)
+        self.area_cloud.setToolTip(
+            "Lê a classificação de cada cena sobre os polígonos. A busca demora "
+            "mais, mas não descarta imagens limpas na sua área.\n"
+            "Disponível no Earth Search; o Copernicus usa a nuvem da cena.")
+        form.addRow("", self.area_cloud)
         search_layout.addLayout(form)
         self.search_button = QPushButton("Buscar imagens")
         self.search_button.clicked.connect(self.search_requested)
         self.search_button.setSizePolicy(
-            QSizePolicy.Expanding, QSizePolicy.Fixed)
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.search_button.setDefault(True)
         self.search_button.setStyleSheet("font-weight: 600;")
         search_layout.addWidget(self.search_button)
@@ -221,7 +229,7 @@ class TimelineDock(QDockWidget):
         visualization_layout = QVBoxLayout(visualization_group)
         visualization_layout.setContentsMargins(8, 6, 8, 8)
         visualization_layout.setSpacing(5)
-        self.slider = QSlider(Qt.Horizontal)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.valueChanged.connect(self.list_widget.setCurrentRow)
         visualization_layout.addWidget(self.slider)
         nav = QHBoxLayout()
@@ -244,7 +252,7 @@ class TimelineDock(QDockWidget):
             self.composition.addItem(f"Banda individual {band}", f"band:{band}")
         self.composition.currentIndexChanged.connect(
             self._composition_changed)
-        self.opacity = QSlider(Qt.Horizontal)
+        self.opacity = QSlider(Qt.Orientation.Horizontal)
         self.opacity.setRange(0, 100)
         self.opacity.setValue(100)
         self.interval = QSpinBox()
@@ -263,6 +271,12 @@ class TimelineDock(QDockWidget):
         render.addRow("Opacidade", self.opacity)
         render.addRow("Intervalo", self.interval)
         render.addRow("", self.show_date_overlay)
+        self.mask_clouds = self._remembered_checkbox(
+            "Excluir nuvens e sombras do NDVI", "mask_clouds", True)
+        self.mask_clouds.setToolTip(
+            "Vale para a prévia, o download e o produto científico de NDVI.")
+        self.mask_clouds.toggled.connect(self._mask_clouds_changed)
+        render.addRow("", self.mask_clouds)
         visualization_layout.addLayout(render)
         self.add_button = QPushButton("Manter prévia no projeto")
         self.add_button.clicked.connect(self.add_requested)
@@ -313,7 +327,7 @@ class TimelineDock(QDockWidget):
         root_layout.addWidget(self.progress)
         self.status = QLabel("Pronto")
         self.status.setWordWrap(True)
-        self.status.setFrameShape(QFrame.StyledPanel)
+        self.status.setFrameShape(QFrame.Shape.StyledPanel)
         self.status.setContentsMargins(6, 4, 6, 4)
         root_layout.addWidget(self.status)
         footer = QHBoxLayout()
@@ -326,13 +340,13 @@ class TimelineDock(QDockWidget):
         self.support_button = QToolButton()
         self.support_button.setText("Apoiar o projeto")
         self.support_button.setAutoRaise(True)
-        self.support_button.setCursor(Qt.PointingHandCursor)
+        self.support_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.support_button.clicked.connect(self._show_support_dialog)
         footer.addWidget(self.support_button)
         self.github_button = QToolButton()
         self.github_button.setText("GitHub")
         self.github_button.setAutoRaise(True)
-        self.github_button.setCursor(Qt.PointingHandCursor)
+        self.github_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.github_button.clicked.connect(self._open_project_url)
         footer.addWidget(self.github_button)
         root_layout.addLayout(footer)
@@ -345,8 +359,8 @@ class TimelineDock(QDockWidget):
         analysis_layout.setSpacing(10)
         explanation = QLabel(
             "Produto científico alinhado em 10 m, com B04, B08, NDVI "
-            "e máscara de pixels válidos. A nebulosidade exportada é o "
-            "valor da cena informado pelo catálogo."
+            "e máscara de pixels válidos. O arquivo guarda a data, a nuvem da "
+            "cena e, quando medida na busca, a nuvem dentro da área."
         )
         explanation.setWordWrap(True)
         explanation.setStyleSheet("color: palette(mid);")
@@ -392,12 +406,43 @@ class TimelineDock(QDockWidget):
             self._choose_zonal_statistics)
         self.analysis_layer_combo.layerChanged.connect(
             self._analysis_product_changed)
+        self.decimal_comma = self._remembered_checkbox(
+            "CSV com vírgula decimal (Excel em português)", "decimal_comma",
+            QLocale().decimalPoint() == ",")
+        statistics_layout.addWidget(self.decimal_comma)
         statistics_layout.addWidget(self.zonal_statistics_button)
         analysis_layout.addWidget(statistics_step)
+
+        chart_step = QGroupBox("4. NDVI ao longo do tempo")
+        chart_layout = QVBoxLayout(chart_step)
+        chart_hint = QLabel(
+            "Mede o NDVI de cada polígono em todas as cenas da lista, sem "
+            "nuvens e sem baixar os arquivos.")
+        chart_hint.setWordWrap(True)
+        chart_hint.setStyleSheet("color: palette(mid);")
+        chart_layout.addWidget(chart_hint)
+        self.ndvi_chart_button = QPushButton("Gerar gráfico de NDVI")
+        self.ndvi_chart_button.clicked.connect(self.ndvi_chart_requested)
+        chart_layout.addWidget(self.ndvi_chart_button)
+        analysis_layout.addWidget(chart_step)
         analysis_layout.addStretch(1)
         self.setWidget(root)
         self.refresh_analysis_layers()
         self._update_controls()
+
+    @staticmethod
+    def _remembered_checkbox(text, key, default):
+        """Checkbox whose state survives between QGIS sessions."""
+        setting = f"sentinel_timeline/{key}"
+        box = QCheckBox(text)
+        box.setChecked(QSettings().value(setting, default, type=bool))
+        box.toggled.connect(
+            lambda checked: QSettings().setValue(setting, bool(checked)))
+        return box
+
+    def _mask_clouds_changed(self, _checked):
+        if self.composition.currentData() == "ndvi" and self._preview_available:
+            self._composition_changed(0)
 
     def set_results(self, groups):
         self.pause()
@@ -407,6 +452,8 @@ class TimelineDock(QDockWidget):
         for group in self.items:
             cloud = group.get("cloud_cover")
             cloud_text = "—" if cloud is None else f"{cloud:.1f}%"
+            if group.get("area_cloud") is not None:
+                cloud_text = f"{group['area_cloud']:.1f}% na área"
             provider = group.get(
                 "provider_label", group.get("provider", "Copernicus"))
             if str(provider).startswith("Copernicus"):
@@ -584,6 +631,7 @@ class TimelineDock(QDockWidget):
         self.remove_button.setEnabled(has_items and available)
         self.download_button.setEnabled(has_items and available)
         self.batch_button.setEnabled(has_items and available)
+        self.ndvi_chart_button.setEnabled(has_items and available)
         self.previous_button.setEnabled(has_multiple and available)
         self.next_button.setEnabled(has_multiple and available)
         self.play_button.setEnabled(
@@ -642,7 +690,7 @@ class TimelineDock(QDockWidget):
 
     def _show_support_dialog(self):
         dialog = SupportDialog(self)
-        dialog.exec_()
+        dialog.exec()
 
     def _open_project_url(self):
         QDesktopServices.openUrl(QUrl(PROJECT_URL))

@@ -54,7 +54,7 @@ def literal_module_constants(source):
 
 
 class ProjectInformationContractTests(unittest.TestCase):
-    def test_support_configuration_is_centralized_and_release_version_is_unchanged(self):
+    def test_support_configuration_is_centralized_and_version_matches_metadata(self):
         source = read_required_source(PROJECT_INFO_SOURCE)
         constants = literal_module_constants(source)
 
@@ -67,7 +67,8 @@ class ProjectInformationContractTests(unittest.TestCase):
             "jogrimarhenrique2019@gmail.com",
         )
         self.assertIsNone(project_info.DONATION_PIX_KEY)
-        self.assertEqual(project_info.PLUGIN_VERSION, "0.6.1")
+        metadata = (ROOT / "metadata.txt").read_text(encoding="utf-8")
+        self.assertIn(f"\nversion={project_info.PLUGIN_VERSION}\n", metadata)
         self.assertEqual(constants.get("PROJECT_URL"), project_info.PROJECT_URL)
 
 
@@ -152,7 +153,7 @@ class SupportDialogContractTests(unittest.TestCase):
             self.source, "SupportDialog", "__init__")
 
         self.assertIn("QDialogButtonBox", constructor)
-        self.assertIn("QDialogButtonBox.Close", constructor)
+        self.assertIn("QDialogButtonBox.StandardButton.Close", constructor)
         self.assertRegex(
             constructor,
             re.compile(

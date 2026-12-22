@@ -56,6 +56,7 @@ def make_plugin(root: Path, metadata: str = VALID_METADATA) -> Path:
     _write(root / "resources" / "icon.png", _png())
     _write(root / "api" / "client.py", "VALUE = 1\n")
     _write(root / "core" / "service.py", "VALUE = 2\n")
+    _write(root / "core" / "project_info.py", 'PLUGIN_VERSION = "0.6.1"\n')
     _write(root / "providers" / "provider.py", "VALUE = 3\n")
     _write(root / "tasks" / "task.py", "VALUE = 4\n")
     _write(root / "ui" / "dock.py", "VALUE = 5\n")
@@ -108,6 +109,7 @@ def test_build_package_creates_expected_release_with_one_root(tmp_path: Path) ->
         "SentinelTimeline/README_PT-BR.md",
         "SentinelTimeline/__init__.py",
         "SentinelTimeline/api/client.py",
+        "SentinelTimeline/core/project_info.py",
         "SentinelTimeline/core/service.py",
         "SentinelTimeline/metadata.txt",
         "SentinelTimeline/providers/provider.py",
@@ -118,7 +120,7 @@ def test_build_package_creates_expected_release_with_one_root(tmp_path: Path) ->
     }
 
 
-def test_build_package_rejects_a_release_version_other_than_061(tmp_path: Path) -> None:
+def test_build_package_rejects_a_version_that_the_interface_does_not_show(tmp_path: Path) -> None:
     metadata = VALID_METADATA.replace("version=0.6.1", "version=0.6.0")
     plugin = make_plugin(tmp_path / "workspace", metadata)
 

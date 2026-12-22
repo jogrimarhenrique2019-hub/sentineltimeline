@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import re
 import shutil
 import sys
 import zipfile
@@ -16,7 +17,6 @@ except ImportError:  # Direct execution: python scripts/package_plugin.py
     from validate_package import validate
 
 PLUGIN_ROOT = "SentinelTimeline"
-RELEASE_VERSION = "0.6.1"
 ROOT_FILES = {
     "__init__.py",
     "sentinel_timeline_plugin.py",
@@ -85,9 +85,19 @@ def _release_version(workspace: Path) -> str:
     except (OSError, UnicodeDecodeError, configparser.Error) as exc:
         raise PackagingError(f"não foi possível ler metadata.txt: {exc}") from exc
     version = parser.get("general", "version", fallback="").strip()
-    if version != RELEASE_VERSION:
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise PackagingError(
-            f"metadata.txt deve declarar a versão {RELEASE_VERSION}; encontrada: {version or '<vazia>'}"
+            f"metadata.txt deve declarar uma versão X.Y.Z; encontrada: {version or '<vazia>'}"
+        )
+    try:
+        source = (workspace / "core" / "project_info.py").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PackagingError(f"não foi possível ler core/project_info.py: {exc}") from exc
+    shown = re.search(r'^PLUGIN_VERSION = "([^"]+)"$', source, re.MULTILINE)
+    if shown is None or shown.group(1) != version:
+        raise PackagingError(
+            f"metadata.txt declara {version}, mas core/project_info.py mostra "
+            f"{shown.group(1) if shown else '<nada>'}"
         )
     return version
 
@@ -136,7 +146,7 @@ def _package_files(workspace: Path) -> list[Path]:
 
 
 def build_package(workspace: Path | str) -> Path:
-    """Create dist/SentinelTimeline_0.6.1.zip and return its absolute path."""
+    """Create dist/SentinelTimeline_<version>.zip and return its absolute path."""
     workspace = Path(workspace).resolve()
     if not workspace.is_dir():
         raise PackagingError(f"workspace inexistente ou inválido: {workspace}")

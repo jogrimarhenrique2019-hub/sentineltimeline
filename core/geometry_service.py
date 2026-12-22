@@ -7,6 +7,8 @@ import hashlib
 import json
 from typing import Any, Iterable, Mapping
 
+from .errors import UserError
+
 try:  # Permite importar e testar o módulo fora do QGIS.
     from qgis.core import (
         QgsCoordinateReferenceSystem,
@@ -23,7 +25,7 @@ except ImportError:  # pragma: no cover - exercitado apenas fora do QGIS.
     QgsWkbTypes = None
 
 
-class GeometryError(ValueError):
+class GeometryError(UserError):
     """Erro de validação ou conversão da área de interesse."""
 
 
@@ -111,7 +113,7 @@ def transform_to_epsg4326(
         if transform_context is None:
             transform_context = QgsProject.instance().transformContext()
         operation = QgsCoordinateTransform(source_crs, target, transform_context)
-        if transformed.transform(operation) != 0:
+        if transformed.transform(operation) != type(transformed).OperationResult.Success:
             raise GeometryError("Falha ao transformar a área para EPSG:4326.")
     return fix_geometry(transformed)
 

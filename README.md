@@ -5,7 +5,7 @@ Sentinel Timeline is a QGIS plugin that searches Sentinel-2 scenes in Earth Sear
 results chronologically, and lets you preview or download raster compositions for an
 area of interest.
 
-Current version: **0.6.1**
+Current version: **0.7.0**
 
 Author: **Jogrimar Henrique**  
 Contact: **jogrimarhenrique2019@gmail.com**
@@ -14,7 +14,7 @@ Portuguese documentation is available in [README_PT-BR.md](README_PT-BR.md).
 
 ## Requirements
 
-- QGIS 3.34 or later in the QGIS 3.x series;
+- QGIS 3.34 or later, including QGIS 4;
 - HTTPS access to the selected imagery service;
 - a valid polygon vector layer;
 - OAuth2 client credentials for protected Copernicus Data Space operations.
@@ -58,7 +58,8 @@ Space administrator.
 2. Select it under **Polygon layer**.
 3. Optionally select features and choose **Use selected features**. If no features are
    selected, the plugin uses the features indicated by the interface.
-4. Set the date range and maximum cloud-cover percentage.
+4. Set the date range and maximum cloud-cover percentage. With Earth Search, keep
+   **Measure cloud only inside the area** on to apply the limit to your polygons.
 5. Click **Search images**.
 6. Browse the timeline with **Previous**, **Next**, or **Play**.
 7. Choose natural color (RGB), false color, NDVI, or an available individual band.
@@ -88,7 +89,19 @@ After downloading a product, select it in **Analysis** and use **Export statisti
 polygon**. The CSV contains valid NDVI pixel count, mean, median, standard deviation,
 minimum, maximum, valid percentage, date, and catalogue cloud cover. Only selected
 polygons are processed. Catalogue cloud cover describes the full scene rather than a
-measurement inside each polygon; `valid_pct` is calculated per polygon.
+measurement inside each polygon; `valid_pct` is calculated per polygon. When the
+search measured it, `area_cloud_pct` holds the cloud cover inside the whole selection,
+and `cloud_mask` tells which SCL classes were removed from NDVI.
+
+### NDVI over time
+
+After an Earth Search query, **Generate NDVI chart** measures every polygon on every
+listed date without downloading the scenes. Clouds and shadows are always excluded.
+The chart window lets you choose the attribute that names each polygon, the minimum
+clean area for a date to count, and export the series as CSV or PNG.
+
+Very small polygons may contain few 10 m pixels, and SCL can miss thin clouds: check
+unexpected drops against the image of that date.
 
 ## Network, proxy, and certificates
 
@@ -124,12 +137,14 @@ new search or authentication.
 
 ## Known limitations
 
-- Compatibility is declared for QGIS 3.34 through 3.x, but every QGIS version and
+- Compatibility is declared for QGIS 3.34 through 4.x, but every QGIS version and
   operating system combination is not guaranteed.
 - Earth Search, Copernicus catalogue, authentication, and processing APIs are external
   services that can change, become unavailable, or impose limits.
 - Catalogue cloud cover describes a scene. Area estimates based on SCL depend on the
   availability and resolution of that product.
+- With Copernicus, the search limit uses the whole-scene cloud cover, and the NDVI
+  chart is not available.
 - Very large or invalid geometries can be rejected or require substantial memory.
 - Mosaics can show radiometric differences between dates or orbits.
 - Reprojection, clipping, and pixel rounding can slightly alter the final raster edge.

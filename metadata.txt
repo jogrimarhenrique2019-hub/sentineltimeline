@@ -1,10 +1,10 @@
 [general]
 name=Sentinel Timeline
 qgisMinimumVersion=3.34
-qgisMaximumVersion=3.99
+qgisMaximumVersion=4.99
 description=Search, explore over time, and download Sentinel-2 imagery from Earth Search or Copernicus Data Space.
-about=Sentinel Timeline queries Sentinel-2 STAC catalogues for an area and date range, organizes scenes chronologically, and creates natural-color, false-color, NDVI, individual-band, and analysis products. Earth Search works without registration; protected Copernicus Data Space operations use OAuth2 credentials stored through QGIS authentication.
-version=0.6.1
+about=Sentinel Timeline queries Sentinel-2 STAC catalogues for an area and date range, organizes scenes chronologically, and creates natural-color, false-color, NDVI, individual-band, and analysis products. It measures cloud cover inside the selected polygons, removes clouds from NDVI, and charts NDVI over time per polygon. Earth Search works without registration; protected Copernicus Data Space operations use OAuth2 credentials stored through QGIS authentication.
+version=0.7.0
 author=Jogrimar Henrique
 email=jogrimarhenrique2019@gmail.com
 repository=https://github.com/jogrimarhenrique2019-hub/sentineltimeline
@@ -16,4 +16,4 @@ icon=resources/icon.png
 experimental=False
 deprecated=False
 hasProcessingProvider=False
-changelog=0.6.1 - Added an optional project-support dialog with future PIX configuration, contact, and GitHub links; hardened STAC requests, cache and filesystem paths, Earth Search COG access, partial-file cleanup, cancellation, output-collision handling, and NDVI nodata handling; made credential testing asynchronous; added safe packaging checks; updated metadata, documentation, and licensing. Verified with 207 passing tests, at least 80 percent coverage across api/core/providers/tasks, QGIS 3.34.11 UI smoke checks, and a validated release ZIP.
+changelog=0.7.0 - Cloud cover measured inside the selected polygons; clouds and shadows removed from NDVI; NDVI chart over time per polygon with CSV and image export; downloads read only the surroundings of distant polygons; QGIS 4 support. Fixed: statistics CSV could carry the date of another scene, Cancel and unload failed after a finished task, searches could reuse the previous area, interrupted previews blocked a scene, empty Copernicus results were shown as connection errors, unclear messages, and settings without effect.

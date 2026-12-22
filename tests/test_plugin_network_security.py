@@ -117,8 +117,8 @@ class PluginNetworkSecurityTests(unittest.TestCase):
     def test_stac_redirects_are_restricted_to_the_same_origin(self):
         source = definition_source("SentinelTimelinePlugin")
 
-        self.assertIn("QNetworkRequest.RedirectPolicyAttribute", source)
-        self.assertIn("QNetworkRequest.SameOriginRedirectPolicy", source)
+        self.assertIn("QNetworkRequest.Attribute.RedirectPolicyAttribute", source)
+        self.assertIn("QNetworkRequest.RedirectPolicy.SameOriginRedirectPolicy", source)
         self.assertIn("reply.url().toString()", source)
         self.assertIn(
             "_validated_stac_request(method, reply.url().toString())",

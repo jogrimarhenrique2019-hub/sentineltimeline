@@ -213,6 +213,11 @@ class StacClient:
         self._transport = transport or QgisNetworkTransport()
         self._base_url = base_url.rstrip("/") + "/"
 
+    def cancel(self) -> None:
+        cancel = getattr(self._transport, "cancel", None)
+        if callable(cancel):
+            cancel()
+
     def search(
         self,
         geometry: Mapping[str, Any],

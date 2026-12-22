@@ -6,8 +6,12 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional
 
 
-# SCL: cloud shadows=3, medium/high probability clouds=8/9, cirrus=10.
-CLOUD_CLASSES = frozenset({3, 8, 9, 10})
+try:
+    from ..core.cloud_mask import CLOUD_CLASSES as _CLOUD_CLASSES
+except ImportError:  # Pure tests import folders as top-level packages.
+    from core.cloud_mask import CLOUD_CLASSES as _CLOUD_CLASSES
+
+CLOUD_CLASSES = frozenset(_CLOUD_CLASSES)
 NODATA_CLASSES = frozenset({0})
 
 

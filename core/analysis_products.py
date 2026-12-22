@@ -34,6 +34,11 @@ def build_analysis_metadata(selected: Mapping[str, Any]) -> dict[str, str]:
         "SCENE_CLOUD_COVER_PERCENT": (
             "UNKNOWN" if cloud is None else f"{float(cloud):g}"
         ),
+        "AREA_CLOUD_COVER_PERCENT": (
+            "UNKNOWN" if selected.get("area_cloud") is None
+            else f"{float(selected['area_cloud']):.2f}"
+        ),
+        "CLOUD_MASK": str(selected.get("cloud_mask") or "NONE"),
         "NDVI_FORMULA": "(B08 - B04) / (B08 + B04)",
         "BAND_1": ANALYSIS_BAND_DESCRIPTIONS[0],
         "BAND_2": ANALYSIS_BAND_DESCRIPTIONS[1],

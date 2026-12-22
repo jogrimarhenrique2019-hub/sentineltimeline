@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import threading
 from typing import Any, Mapping, Optional
 
 
@@ -54,6 +55,17 @@ class QgisNetworkTransport:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds deve ser positivo")
         self.timeout_seconds = int(timeout_seconds)
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._feedback: Any = None
+
+    def cancel(self) -> None:
+        """Abort the request in progress and refuse any later one."""
+        with self._lock:
+            self._cancelled = True
+            feedback = self._feedback
+        if feedback is not None:
+            feedback.cancel()
 
     def request(
         self,
@@ -71,7 +83,7 @@ class QgisNetworkTransport:
         # transport without requiring a QGIS Python runtime.
         from qgis.PyQt.QtCore import QByteArray, QUrl
         from qgis.PyQt.QtNetwork import QNetworkRequest
-        from qgis.core import QgsBlockingNetworkRequest
+        from qgis.core import QgsBlockingNetworkRequest, QgsFeedback
 
         request = QNetworkRequest(QUrl(url))
         for name, value in (headers or {}).items():
@@ -82,21 +94,35 @@ class QgisNetworkTransport:
 
         blocker = QgsBlockingNetworkRequest()
         timeout_ms = int(timeout or self.timeout_seconds) * 1000
-        if hasattr(blocker, "setTimeout"):
-            blocker.setTimeout(timeout_ms)
+        # QgsBlockingNetworkRequest has no timeout of its own. QGIS also applies
+        # the limit configured in Settings > Options > Network, if shorter.
+        if hasattr(request, "setTransferTimeout"):
+            request.setTransferTimeout(timeout_ms)
+        feedback = QgsFeedback()
+        with self._lock:
+            if self._cancelled:
+                raise TransportError("Operação cancelada.")
+            self._feedback = feedback
 
         verb = method.upper()
         payload = QByteArray(body or b"")
-        if verb == "GET":
-            error = blocker.get(request)
-        elif verb == "POST":
-            error = blocker.post(request, payload)
-        elif verb == "PUT":
-            error = blocker.put(request, payload)
-        elif verb == "DELETE":
-            error = blocker.deleteResource(request)
-        else:
-            raise ValueError(f"Método HTTP não suportado: {verb}")
+        try:
+            if verb == "GET":
+                blocker.get(request, False, feedback)
+            elif verb == "POST":
+                blocker.post(request, payload, False, feedback)
+            elif verb == "PUT":
+                blocker.put(request, payload, feedback)
+            elif verb == "DELETE":
+                blocker.deleteResource(request, feedback)
+            else:
+                raise ValueError(f"Método HTTP não suportado: {verb}")
+        finally:
+            with self._lock:
+                self._feedback = None
+                cancelled = self._cancelled
+        if cancelled:
+            raise TransportError("Operação cancelada.")
 
         reply = blocker.reply()
         if reply is None:
@@ -104,7 +130,7 @@ class QgisNetworkTransport:
                 self._error_message(blocker, "A rede do QGIS não retornou resposta.")
             )
 
-        status_attr = QNetworkRequest.HttpStatusCodeAttribute
+        status_attr = QNetworkRequest.Attribute.HttpStatusCodeAttribute
         status = reply.attribute(status_attr)
         status_code = int(status) if status is not None else 0
         response_body = (
@@ -120,10 +146,11 @@ class QgisNetworkTransport:
         }
 
         # QgsBlockingNetworkRequest errors include proxy/SSL diagnostics.
-        no_error = getattr(QgsBlockingNetworkRequest, "NoError", 0)
-        if int(error) != int(no_error) and status_code == 0:
+        # An expired time limit arrives as an aborted reply without a status.
+        if status_code == 0:
             raise TransportError(
-                self._error_message(blocker, "Falha de rede no QGIS."),
+                self._error_message(
+                    blocker, "Sem conexão ou sem resposta do serviço a tempo."),
                 status_code=status_code or None,
                 response_body=response_body,
             )

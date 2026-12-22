@@ -55,7 +55,7 @@ class SettingsDialogConnectionContractTests(unittest.TestCase):
         constructor = method_source(self.source, "__init__")
         finished = method_source(self.source, "_connection_test_finished")
 
-        self.assertIn("self.secret.setEchoMode(QLineEdit.Password)", constructor)
+        self.assertIn("self.secret.setEchoMode(QLineEdit.EchoMode.Password)", constructor)
         self.assertNotIn("self.secret.setEchoMode", method_source(self.source, "_test"))
         self.assertNotIn("str(error)", finished)
         self.assertNotRegex(finished, r'f[\'\"](?:Falha|Erro).*\{error\}')

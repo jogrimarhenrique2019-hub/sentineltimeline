@@ -226,7 +226,7 @@ class TimelineDockContractTests(unittest.TestCase):
         self.assertIn("class CanvasResizeFilter(QObject):", source)
         self.assertIn("canvas.installEventFilter(self._canvas_filter)", source)
         self.assertIn("self.update_date_overlay()", source)
-        self.assertIn("Qt.WA_TransparentForMouseEvents", source)
+        self.assertIn("Qt.WidgetAttribute.WA_TransparentForMouseEvents", source)
         self.assertIn("self._date_label.move(", source)
 
     def test_playback_prefers_downloaded_qgis_layer(self):

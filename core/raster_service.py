@@ -67,7 +67,9 @@ class RasterService:
 
     @classmethod
     def mosaic(cls, sources: Iterable[str | os.PathLike[str]],
-               output: str | os.PathLike[str]) -> Path:
+               output: str | os.PathLike[str],
+               nodata: float | None = None) -> Path:
+        """Join blocks; ``nodata`` fills the gaps between distant ones."""
         inputs = [str(Path(source)) for source in sources]
         if not inputs:
             raise ValueError("Nenhum bloco para criar o mosaico")
@@ -75,7 +77,9 @@ class RasterService:
         target = Path(output)
         target.parent.mkdir(parents=True, exist_ok=True)
         vrt = str(target) + ".vrt"
-        dataset = gdal.BuildVRT(vrt, inputs)
+        fill = {} if nodata is None else {
+            "srcNodata": nodata, "VRTNodata": nodata}
+        dataset = gdal.BuildVRT(vrt, inputs, **fill)
         if dataset is None:
             raise RuntimeError("Falha ao criar mosaico virtual")
         dataset = None
@@ -154,6 +158,15 @@ class RasterService:
         return True
 
     validate_raster = validate
+
+    @classmethod
+    def read_metadata(cls, path: str | os.PathLike[str]) -> dict[str, str]:
+        """Return the tags stored in a GeoTIFF, or nothing if unreadable."""
+        try:
+            dataset = cls._gdal().Open(str(path))
+            return dict(dataset.GetMetadata() or {})
+        except (AttributeError, RuntimeError):
+            return {}
 
     @classmethod
     def write_metadata(

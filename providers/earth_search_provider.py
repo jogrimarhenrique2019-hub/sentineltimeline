@@ -18,7 +18,7 @@ ASSET_MAPPING = {
     "B01": "coastal", "B02": "blue", "B03": "green", "B04": "red",
     "B05": "rededge1", "B06": "rededge2", "B07": "rededge3",
     "B08": "nir", "B8A": "nir08", "B09": "nir09",
-    "B11": "swir16", "B12": "swir22",
+    "B11": "swir16", "B12": "swir22", "SCL": "scl",
 }
 
 
@@ -44,6 +44,9 @@ class EarthSearchProvider(SentinelProvider):
 
     def __init__(self, transport=None):
         self.client = StacClient(transport=transport, base_url=EARTH_SEARCH_URL)
+
+    def cancel(self) -> None:
+        self.client.cancel()
 
     def normalize_item(self, item: Mapping[str, Any]) -> SceneResult:
         properties = dict(item.get("properties") or {})

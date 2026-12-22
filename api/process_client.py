@@ -30,6 +30,11 @@ class ProcessClient:
         self._transport = transport or QgisNetworkTransport(timeout_seconds=180)
         self._process_url = process_url
 
+    def cancel(self) -> None:
+        cancel = getattr(self._transport, "cancel", None)
+        if callable(cancel):
+            cancel()
+
     def process(
         self,
         payload: Mapping[str, Any],

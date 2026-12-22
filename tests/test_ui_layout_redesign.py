@@ -62,7 +62,7 @@ class TimelineDockLayoutRedesignContractTests(unittest.TestCase):
             self.source,
             re.compile(
                 r"self\.search_button\.setSizePolicy\(\s*"
-                r"QSizePolicy\.Expanding,\s*QSizePolicy\.Fixed\s*\)"
+                r"QSizePolicy\.Policy\.Expanding,\s*QSizePolicy\.Policy\.Fixed\s*\)"
             ),
         )
 

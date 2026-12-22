@@ -11,7 +11,9 @@ class DownloadTask(SentinelTask):
     def __init__(self, service: Any, *args: Any, **kwargs: Any) -> None:
         task_options = {
             key: kwargs.pop(key)
-            for key in ("tracker", "request_id", "on_success", "on_error")
+            for key in (
+                "tracker", "request_id", "on_success", "on_error", "on_discard",
+            )
             if key in kwargs
         }
         super().__init__("Baixar GeoTIFF Sentinel-2", **task_options)

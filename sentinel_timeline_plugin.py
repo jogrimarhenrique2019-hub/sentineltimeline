@@ -17,9 +17,9 @@ from pathlib import Path
 from qgis.PyQt.QtCore import (
     QByteArray, QEvent, QObject, QSettings, Qt, QTimer, QUrl,
 )
-from qgis.PyQt.QtGui import QColor, QIcon
-from qgis.PyQt.QtNetwork import QNetworkRequest
-from qgis.PyQt.QtWidgets import QAction, QApplication, QLabel, QMessageBox
+from qgis.PyQt.QtGui import QAction, QColor, QIcon
+from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
+from qgis.PyQt.QtWidgets import QApplication, QDialog, QLabel, QMessageBox
 from qgis.core import (
     QgsApplication, QgsAuthMethodConfig, QgsColorRampShader,
     QgsContrastEnhancement,
@@ -39,20 +39,32 @@ from .api.stac_client import (
 from .core.analysis_products import (
     ANALYSIS_BAND_DESCRIPTIONS, build_analysis_metadata,
 )
+from .core.area_series import AreaCloudSearch, AreaSampler, NdviSeries
+from .core.area_windows import (
+    plan_windows, snap_bounds, windows_hectares,
+)
 from .core.cache_manager import CacheManager
+from .core.cloud_mask import mask_description, masked_classes
 from .core.date_overlay import format_acquisition_date, overlay_metrics
-from .core.geometry_service import prepare_selected_geometry
+from .core.errors import UserError
+from .core.geometry_service import (
+    prepare_selected_geometry, transform_to_epsg4326,
+)
 from .core.image_quality import download_filename, native_resolution
 from .core.raster_service import RasterService
 from .core.earth_search_raster import EarthSearchRasterRunner
 from .core.timeline_service import TimelineService
 from .tasks import DownloadTask, PreviewTask, RequestTracker, SearchTask
 from .providers import CopernicusProvider, EarthSearchProvider
+from .ui.ndvi_chart import NdviChartDialog
 from .ui.settings_dialog import SettingsDialog
 from .ui.timeline_dock import TimelineDock
 
 
 BUFFER_METRES = 100.0
+LARGE_DOWNLOAD_HECTARES = 50_000
+LEFTOVER_AGE_SECONDS = 86_400
+EXACT_CONTRAST_PIXELS = 30_000_000
 _STAC_URL_PARTS = urllib.parse.urlsplit(STAC_URL)
 STAC_ORIGIN = f"{_STAC_URL_PARTS.scheme}://{_STAC_URL_PARTS.netloc}"
 STAC_ITEMS_URL = urllib.parse.urljoin(
@@ -99,6 +111,9 @@ def _redacted_error_detail(error):
 
 def _friendly_error_message(error):
     """Map implementation failures to concise, non-technical UI messages."""
+    own_message = getattr(error, "user_message", None)
+    if own_message:
+        return own_message
     if isinstance(error, InterruptedError):
         return "A operação foi cancelada."
     if isinstance(error, TimeoutError):
@@ -111,6 +126,13 @@ def _friendly_error_message(error):
         return "Não foi possível conectar ao serviço. Verifique sua conexão."
     if isinstance(error, ValueError):
         return "Verifique os dados informados e tente novamente."
+    status = getattr(error, "status_code", None)
+    if status in (401, 403):
+        return "Não foi possível autenticar no serviço. Verifique as credenciais."
+    if status == 429:
+        return "O serviço atingiu o limite de consultas. Aguarde e tente novamente."
+    if status and status >= 500:
+        return "O serviço está temporariamente indisponível. Tente mais tarde."
     lowered = str(error).lower()
     if any(word in lowered for word in ("authorization", "autentica", "401", "403")):
         return "Não foi possível autenticar no serviço. Verifique as credenciais."
@@ -131,10 +153,20 @@ def _available_output_path(output):
     raise FileExistsError("Não há nome de arquivo disponível para o download.")
 
 
+def csv_row(row, decimal_comma):
+    """Write decimals the way the user's spreadsheet reads them."""
+    if not decimal_comma:
+        return row
+    return {
+        key: str(value).replace(".", ",") if isinstance(value, float) else value
+        for key, value in row.items()
+    }
+
+
 EVALSCRIPTS = {
     "rgb": '//VERSION=3\nfunction setup(){return {input:["B02","B03","B04","dataMask"],output:{bands:4,sampleType:"UINT8"}};} function evaluatePixel(s){return [Math.min(255,637.5*s.B04),Math.min(255,637.5*s.B03),Math.min(255,637.5*s.B02),255*s.dataMask];}',
     "false_color": '//VERSION=3\nfunction setup(){return {input:["B03","B04","B08","dataMask"],output:{bands:4,sampleType:"UINT8"}};} function evaluatePixel(s){return [Math.min(255,637.5*s.B08),Math.min(255,637.5*s.B04),Math.min(255,637.5*s.B03),255*s.dataMask];}',
-    "ndvi": '//VERSION=3\nfunction setup(){return {input:["B04","B08","dataMask"],output:{bands:2,sampleType:"FLOAT32",nodataValue:-9999}};} function evaluatePixel(s){let d=s.B08+s.B04;return [d===0?0:(s.B08-s.B04)/d,255*s.dataMask];}',
+    "ndvi": '//VERSION=3\nfunction setup(){return {input:["B04","B08","dataMask"],output:{bands:2,sampleType:"FLOAT32",nodataValue:-9999}};} function evaluatePixel(s){let d=s.B08+s.B04;return [d===0?-9999:(s.B08-s.B04)/d,255*s.dataMask];}',
     "analysis": '//VERSION=3\nfunction setup(){return {input:["B04","B08","dataMask"],output:{bands:4,sampleType:"FLOAT32",nodataValue:-9999}};} function evaluatePixel(s){let d=s.B08+s.B04;let ndvi=d===0?-9999:(s.B08-s.B04)/d;return [s.B04,s.B08,ndvi,s.dataMask];}',
     "scl": '//VERSION=3\nfunction setup(){return {input:["SCL","dataMask"],output:{bands:2,sampleType:"UINT8"}};} function evaluatePixel(s){return [s.SCL,s.dataMask];}',
 }
@@ -148,12 +180,32 @@ class CanvasResizeFilter(QObject):
         self.callback = callback
 
     def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Resize, QEvent.Show):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
             QTimer.singleShot(0, self.callback)
         return super().eventFilter(watched, event)
 
 
-def evalscript(composition):
+def _cloud_free_evalscript(composition, include_snow):
+    """NDVI scripts that drop the SCL cloud, shadow and snow classes."""
+    classes = ",".join(map(str, masked_classes(include_snow)))
+    analysis = composition == "analysis"
+    bands = 4 if analysis else 2
+    values = (
+        "[s.B04,s.B08,ok?(s.B08-s.B04)/d:-9999,ok?1:0]" if analysis
+        else "[ok?(s.B08-s.B04)/d:-9999,ok?255:0]"
+    )
+    return (
+        '//VERSION=3\nfunction setup(){return {input:["B04","B08","SCL","dataMask"],'
+        f'output:{{bands:{bands},sampleType:"FLOAT32",nodataValue:-9999}}}};}} '
+        "function evaluatePixel(s){let d=s.B08+s.B04;"
+        f"let ok=s.dataMask===1&&d>0&&[{classes}].indexOf(s.SCL)<0;"
+        f"return {values};}}"
+    )
+
+
+def evalscript(composition, cloud_mask=False, include_snow=False):
+    if cloud_mask and composition in ("ndvi", "analysis"):
+        return _cloud_free_evalscript(composition, include_snow)
     if composition.startswith("band:"):
         band = composition.split(":", 1)[1].upper()
         if band not in {"B01", "B02", "B03", "B04", "B05", "B06", "B07",
@@ -208,9 +260,13 @@ class DownloadRunner:
     def __init__(self, process_client):
         self.client = process_client
 
+    def cancel(self):
+        self.client.cancel()
+
     def download(self, *, geometry, clip_geometry, bbox, crs, start, end,
                  output, resolution, composition, cancel_check=None,
-                 progress_callback=None):
+                 progress_callback=None, windows=None, cloud_mask=False,
+                 include_snow=False):
         destination = Path(output)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
@@ -218,39 +274,48 @@ class DownloadRunner:
         width = max(1, math.ceil((bbox[2] - bbox[0]) / resolution))
         height = max(1, math.ceil((bbox[3] - bbox[1]) / resolution))
         max_side = 2500
-        columns, rows = math.ceil(width / max_side), math.ceil(height / max_side)
+        step_x = (bbox[2] - bbox[0]) / width
+        step_y = (bbox[3] - bbox[1]) / height
+        tiles = [
+            (left + x, top + y, min(max_side, columns - x), min(max_side, rows - y))
+            for left, top, columns, rows in windows or [(0, 0, width, height)]
+            for y in range(0, rows, max_side)
+            for x in range(0, columns, max_side)
+        ]
+        script = (
+            evalscript(composition, True, include_snow)
+            if cloud_mask else evalscript(composition)
+        )
         temp = Path(tempfile.mkdtemp(prefix="sentinel-timeline-"))
         paths = []
         partial = None
         try:
-            total = rows * columns
-            completed = 0
-            for row in range(rows):
-                for column in range(columns):
-                    if cancel_check and cancel_check():
-                        raise RuntimeError("Download cancelado pelo usuário.")
-                    tile_bbox = (
-                        bbox[0] + (bbox[2] - bbox[0]) * column / columns,
-                        bbox[1] + (bbox[3] - bbox[1]) * row / rows,
-                        bbox[0] + (bbox[2] - bbox[0]) * (column + 1) / columns,
-                        bbox[1] + (bbox[3] - bbox[1]) * (row + 1) / rows,
-                    )
-                    payload = self.client.build_payload(
-                        geometry=None, bbox=tile_bbox, crs=crs,
-                        start=start, end=end, evalscript=evalscript(composition),
-                        width=max(1, round(width / columns)),
-                        height=max(1, round(height / rows)),
-                    )
-                    path = temp / f"tile-{row}-{column}.tif"
-                    path.write_bytes(self.client.process(payload))
-                    paths.append(path)
-                    completed += 1
-                    if progress_callback:
-                        progress_callback(75 * completed / total)
+            for number, (x, y, columns, rows) in enumerate(tiles, 1):
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Download cancelado pelo usuário.")
+                tile_bbox = (
+                    bbox[0] + x * step_x, bbox[3] - (y + rows) * step_y,
+                    bbox[0] + (x + columns) * step_x, bbox[3] - y * step_y,
+                )
+                payload = self.client.build_payload(
+                    geometry=None, bbox=tile_bbox, crs=crs,
+                    start=start, end=end, evalscript=script,
+                    width=columns, height=rows,
+                )
+                path = temp / f"tile-{number}.tif"
+                path.write_bytes(self.client.process(payload))
+                paths.append(path)
+                if progress_callback:
+                    progress_callback(75 * number / len(tiles))
             if cancel_check and cancel_check():
                 raise RuntimeError("Download cancelado pelo usuário.")
             mosaic = temp / "mosaic.tif"
-            RasterService.mosaic(paths, mosaic)
+            if windows and len(windows) > 1 and composition not in (
+                "rgb", "false_color"
+            ):
+                RasterService.mosaic(paths, mosaic, nodata=-9999)
+            else:
+                RasterService.mosaic(paths, mosaic)
             if progress_callback:
                 progress_callback(85)
             with tempfile.NamedTemporaryFile(
@@ -294,6 +359,9 @@ class SentinelTimelinePlugin:
         self.action = None
         self.dock = None
         self.prepared = None
+        self._prepared_layer_id = None
+        self._area_features = []
+        self._chart_dialogs = []
         self.tasks = []
         self.tracker = RequestTracker()
         self._search_reply = None
@@ -318,6 +386,7 @@ class SentinelTimelinePlugin:
         self.cache = CacheManager(
             cache_dir, float(QSettings().value("sentinel_timeline/cache_mb", 1024))
         )
+        self.cache.remove_leftovers(LEFTOVER_AGE_SECONDS)
 
     def initGui(self):
         self.action = QAction(
@@ -337,6 +406,9 @@ class SentinelTimelinePlugin:
         if self.dock:
             self.iface.removeDockWidget(self.dock)
             self.dock.deleteLater()
+        for dialog in self._chart_dialogs:
+            dialog.close()
+        self._chart_dialogs = []
 
     def show_dock(self):
         if not self.dock:
@@ -346,9 +418,8 @@ class SentinelTimelinePlugin:
             self.dock.preview_requested.connect(self.preview)
             self.dock.download_requested.connect(self.download)
             self.dock.add_requested.connect(self.add_preview)
-            self.dock.settings_requested.connect(
-                lambda: SettingsDialog(self.credentials, self.iface.mainWindow()).exec()
-            )
+            self.dock.settings_requested.connect(self.open_settings)
+            self.dock.ndvi_chart_requested.connect(self.ndvi_chart)
             self.dock.clear_cache_requested.connect(self.clear_cache)
             self.dock.cancel_requested.connect(self.cancel)
             self.dock.item_removed.connect(self.item_removed)
@@ -360,7 +431,7 @@ class SentinelTimelinePlugin:
             self.dock.opacity.valueChanged.connect(self.apply_opacity)
             self.dock.date_overlay_changed.connect(
                 self.set_date_overlay_enabled)
-            self.iface.addDockWidget(Qt.RightDockWidgetArea, self.dock)
+            self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self.dock.show()
         self.dock.raise_()
 
@@ -369,8 +440,8 @@ class SentinelTimelinePlugin:
             return
         canvas = self.iface.mapCanvas()
         self._date_label = QLabel(canvas)
-        self._date_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._date_label.setAlignment(Qt.AlignCenter)
+        self._date_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._date_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._date_label.hide()
         self._canvas_filter = CanvasResizeFilter(
             self.update_date_overlay, canvas)
@@ -429,27 +500,68 @@ class SentinelTimelinePlugin:
             return
         self.update_date_overlay()
 
+    def open_settings(self):
+        dialog = SettingsDialog(self.credentials, self.iface.mainWindow())
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.cache.set_max_size(
+                float(QSettings().value("sentinel_timeline/cache_mb", 1024)))
+
+    @staticmethod
+    def _snow_is_cloud():
+        return QSettings().value(
+            "sentinel_timeline/snow_cloud", True, type=bool)
+
     def use_selection(self):
+        """Read the polygons selected now; return whether it worked."""
         try:
-            self.prepared = prepare_selected_geometry(self.dock.layer_combo.currentLayer())
+            layer = self.dock.layer_combo.currentLayer()
+            previous = self.prepared
+            self.prepared = prepare_selected_geometry(layer)
+            self._prepared_layer_id = layer.id()
+            names = [field.name() for field in layer.fields()]
+            self._area_features = [
+                (
+                    {name: feature[name] for name in names},
+                    transform_to_epsg4326(feature.geometry(), layer.crs()),
+                )
+                for feature in layer.selectedFeatures()
+            ]
             area = self.prepared.area_square_metres
             area_text = f"{area / 10000:.2f} ha" if area is not None else "área calculada"
             self.dock.area_label.setText(
                 f"{self.prepared.feature_count} feição(ões), {area_text}"
             )
+            if (
+                self.dock.items and previous is not None
+                and previous.geometry_hash != self.prepared.geometry_hash
+            ):
+                self.dock.status.setText(
+                    "A área mudou. Busque as imagens novamente para atualizar "
+                    "a lista.")
+            return True
         except Exception as error:
             self.show_error(error)
+            return False
+
+    def _refresh_area(self):
+        """Make a search follow the current layer and selection."""
+        layer = self.dock.layer_combo.currentLayer()
+        unchanged = (
+            self.prepared is not None and layer is not None
+            and layer.id() == self._prepared_layer_id
+            and not layer.selectedFeatureCount()
+        )
+        return True if unchanged else self.use_selection()
 
     def auth(self):
         client_id, secret = self.credentials.credentials()
         if not client_id or not secret:
-            raise RuntimeError("Configure o Client ID e Client Secret.")
+            raise UserError(
+                "Configure o Client ID e o Client Secret em Configurar acesso.")
         return AuthClient(client_id, secret, transport=QgisNetworkTransport())
 
     def search(self):
-        if not self.prepared:
-            self.use_selection()
-        if not self.prepared:
+        if not self._refresh_area():
             return
         self._catalog_search_generation += 1
         generation = self._catalog_search_generation
@@ -496,6 +608,10 @@ class SentinelTimelinePlugin:
     def _search_earth(self):
         try:
             provider = EarthSearchProvider(QgisNetworkTransport(90))
+            message = "Pesquisando Earth Search…"
+            if self.dock.area_cloud.isChecked():
+                provider = AreaCloudSearch(provider, self._area_sampler(20))
+                message = "Pesquisando e medindo a nuvem dentro da área…"
             request_id = self.tracker.next()
             task = SearchTask(
                 provider, self._catalog_footprints(),
@@ -506,7 +622,7 @@ class SentinelTimelinePlugin:
                 on_success=self._earth_search_finished,
                 on_error=self._earth_search_error,
             )
-            self.start_task(task, "Pesquisando Earth Search…")
+            self.start_task(task, message)
         except Exception as error:
             self.task_error(error)
 
@@ -525,9 +641,9 @@ class SentinelTimelinePlugin:
     def _offer_copernicus(self, message):
         choice = QMessageBox.question(
             self.iface.mainWindow(), "Sentinel Timeline", message,
-            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
         )
-        if choice != QMessageBox.Yes:
+        if choice != QMessageBox.StandardButton.Yes:
             return
         self.dock.provider.setCurrentIndex(
             self.dock.provider.findData("copernicus"))
@@ -535,13 +651,17 @@ class SentinelTimelinePlugin:
         if client_id and secret:
             self.search()
         else:
-            SettingsDialog(self.credentials, self.iface.mainWindow()).exec()
+            self.open_settings()
 
     def _earth_search_finished(self, scenes):
-        items = [scene.to_timeline_item() for scene in scenes]
+        items = [
+            scene if isinstance(scene, dict) else scene.to_timeline_item()
+            for scene in scenes
+        ]
         if items:
             self.search_finished(items)
             return
+        self.dock.set_results([])
         self.dock.set_busy(False, "Nenhuma imagem encontrada no Earth Search.")
         self._offer_copernicus(
             "Nenhuma imagem encontrada no Earth Search para os filtros selecionados.\n\n"
@@ -586,11 +706,18 @@ class SentinelTimelinePlugin:
                         f"Resultados parciais carregados; "
                         f"{self._search_failures} consulta(s) falharam no CDSE."
                     )
-            else:
-                self.task_error(RuntimeError(
-                    "O servidor CDSE não respondeu às consultas. "
-                    "Aguarde alguns minutos e tente novamente."
+            elif self._search_failures:
+                self.task_error(UserError(
+                    f"{self._search_failures} de {self._search_total} "
+                    "consulta(s) ao Copernicus falharam e nenhuma imagem foi "
+                    "encontrada. Aguarde alguns minutos e tente novamente."
                 ))
+            else:
+                self.dock.set_results([])
+                self.dock.set_busy(
+                    False,
+                    "Nenhuma imagem encontrada no Copernicus. Aumente o período "
+                    "ou o limite de nuvens.")
             return
         url = self._search_queue.pop(0)
         remaining = len(self._search_queue) + 1
@@ -631,8 +758,8 @@ class SentinelTimelinePlugin:
             return
         request = QNetworkRequest(QUrl(url))
         request.setAttribute(
-            QNetworkRequest.RedirectPolicyAttribute,
-            QNetworkRequest.SameOriginRedirectPolicy,
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.SameOriginRedirectPolicy,
         )
         request.setRawHeader(QByteArray(b"Accept"), QByteArray(b"application/geo+json"))
         request.setRawHeader(QByteArray(b"Content-Type"), QByteArray(b"application/json"))
@@ -706,16 +833,17 @@ class SentinelTimelinePlugin:
             self._release_stac_reply(reply, abort=True)
             self.task_error(error)
             return
-        status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+        status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
         content = bytes(reply.readAll())
-        network_error = reply.error()
+        network_error = (
+            reply.error() != QNetworkReply.NetworkError.NoError)
         error_text = reply.errorString()
         self._release_stac_reply(reply)
         valid_page = is_valid_stac_page(status, content)
         if not valid_page:
             status_code = int(status or 0)
             transient = bool(network_error) or status_code in (
-                0, 200, 500, 502, 503, 504
+                0, 200, 429, 500, 502, 503, 504
             )
             if transient and retry < 3:
                 delay_ms = retry_delay_ms(retry)
@@ -810,6 +938,8 @@ class SentinelTimelinePlugin:
                            if group["items"] else "sentinel-2-l2a"),
             "processing_level": (((group["items"][0].get("properties") or {}).get(
                 "processing:level")) or "L2A" if group["items"] else "L2A"),
+            "area_cloud": ((group["items"][0].get("sentinel_area") or {}).get(
+                "cloud") if group["items"] else None),
         } for group in groups]
         self.dock.set_results(results)
         self.dock.set_busy(False)
@@ -865,7 +995,7 @@ class SentinelTimelinePlugin:
 
     def _preview(self):
         if not self.prepared or not self.dock.current_result():
-            self.show_error(ValueError("Selecione uma área e uma imagem."))
+            self.show_error(UserError("Selecione uma área e uma imagem."))
             return
         selected = self.dock.current_result()
         composition = self.dock.composition.currentData()
@@ -878,33 +1008,39 @@ class SentinelTimelinePlugin:
             self.show_downloaded_layer(layer_id)
             return
         start, end = self.window()
+        cloud_mask = self.dock.mask_clouds.isChecked()
+        snow = self._snow_is_cloud()
         key = self.cache.make_key(
             self.prepared.geometry_hash, self.dock.current_result()["id"],
             selected.get("provider", "copernicus"), composition,
-            "ndvi-redgreen-buffer100-v2" if composition == "ndvi"
-            else "preview-render-buffer100-v4",
+            f"ndvi-v3-{mask_description(cloud_mask, snow)}"
+            if composition == "ndvi" else "preview-render-v5",
         )
         cached = self.cache.get_path(key)
         if cached:
             self.show_raster(cached)
             return
         if selected.get("provider") == "earth_search":
-            _geometry, metric_bbox, crs = self.projected_area()
+            metric_bbox, crs, _windows = self.area_plan(10)
             width, height = RasterService.dimensions(metric_bbox, 10)
             preview_width, preview_height = RasterService.preview_dimensions(width, height)
             preview_resolution = max(
                 (metric_bbox[2] - metric_bbox[0]) / preview_width,
                 (metric_bbox[3] - metric_bbox[1]) / preview_height,
             )
-            temporary = self.cache.directory / f".{key}.preview.tif"
+            temporary = self.cache.temporary_path(".tif")
+            windows = plan_windows(
+                self._area_boxes(), metric_bbox, preview_resolution)
             task = DownloadTask(
                 EarthSearchRasterRunner(selected["scenes"]),
                 bbox=metric_bbox, crs=crs, output=temporary,
                 resolution=preview_resolution, composition=composition,
-                preview=True,
+                preview=True, windows=windows, cloud_mask=cloud_mask,
+                include_snow=snow,
                 tracker=self.tracker, request_id=self.tracker.next(),
                 on_success=lambda path: self._earth_preview_finished(key, path),
-                on_error=self._earth_search_error,
+                on_error=self.task_error,
+                on_discard=lambda: self._discard_file(temporary),
             )
             self.start_task(task, "Lendo pré-visualização COG…")
             return
@@ -915,7 +1051,8 @@ class SentinelTimelinePlugin:
         client = ProcessClient(self.auth(), transport=QgisNetworkTransport(180))
         payload = client.build_payload(
             geometry=None, bbox=bbox, start=start, end=end,
-            evalscript=evalscript(composition), width=width, height=height
+            evalscript=evalscript(composition, cloud_mask, snow),
+            width=width, height=height
         )
         request_id = self.tracker.next()
         task = PreviewTask(
@@ -927,9 +1064,16 @@ class SentinelTimelinePlugin:
 
     def _earth_preview_finished(self, key, path):
         cached = self.cache.put_file(key, path, ".tif")
-        Path(path).unlink(missing_ok=True)
+        self._discard_file(path)
         self.show_raster(cached)
         self.dock.set_busy(False, "Pré-visualização Earth Search carregada.")
+
+    @staticmethod
+    def _discard_file(path):
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:  # still open; removed when the cache is next cleaned
+            return
 
     def preview_finished(self, key, data):
         path = self.cache.put_bytes(key, data, ".tif")
@@ -1001,6 +1145,10 @@ class SentinelTimelinePlugin:
         raster.setContrastEnhancement(
             QgsContrastEnhancement.StretchToMinimumMaximum,
             QgsRasterMinMaxOrigin.CumulativeCut,
+            QgsRectangle(),
+            # Sampling can miss distant polygons entirely; 0 reads every pixel.
+            0 if raster.width() * raster.height() <= EXACT_CONTRAST_PIXELS
+            else 250_000,
         )
 
     def apply_opacity(self, value):
@@ -1020,7 +1168,7 @@ class SentinelTimelinePlugin:
                 layer.setName("Sentinel Timeline — adicionada")
                 self.dock.set_preview_available(False)
                 return
-        self.show_error(ValueError("Visualize uma imagem primeiro."))
+        self.show_error(UserError("Visualize uma imagem primeiro."))
 
     def item_removed(self, has_remaining):
         project = QgsProject.instance()
@@ -1033,16 +1181,52 @@ class SentinelTimelinePlugin:
         elif self._date_label is not None:
             self._date_label.hide()
 
-    def projected_area(self):
+    def _metric_transform(self):
+        return QgsCoordinateTransform(
+            QgsCoordinateReferenceSystem("EPSG:4326"),
+            QgsCoordinateReferenceSystem(f"EPSG:{self._metric_epsg()}"),
+            QgsProject.instance().transformContext(),
+        )
+
+    def _area_boxes(self):
+        """Buffered boxes of each separate polygon, in metres."""
+        geometry = QgsGeometry(self.prepared.geometry)
+        geometry.transform(self._metric_transform())
+        boxes = []
+        for part in geometry.asGeometryCollection() or [geometry]:
+            box = part.boundingBox()
+            box.grow(BUFFER_METRES)
+            boxes.append((
+                box.xMinimum(), box.yMinimum(), box.xMaximum(), box.yMaximum()))
+        return boxes
+
+    def area_plan(self, resolution):
+        """Pixel-aligned bounds plus the windows that hold the polygons."""
+        _geometry, bbox, crs = self.projected_area()
+        bbox = snap_bounds(bbox, resolution)
+        return bbox, crs, plan_windows(self._area_boxes(), bbox, resolution)
+
+    def _area_sampler(self, resolution):
+        transform = self._metric_transform()
+        polygons = []
+        for _attributes, geometry in self._area_features:
+            projected = QgsGeometry(geometry)
+            projected.transform(transform)
+            polygons.append(json.loads(projected.asJson(3)))
+        _geometry, bbox, _crs = self.projected_area()
+        return AreaSampler(
+            polygons, self._area_boxes(), bbox, f"EPSG:{self._metric_epsg()}",
+            resolution=resolution, include_snow=self._snow_is_cloud())
+
+    def _metric_epsg(self):
         point = self.prepared.geometry.centroid().asPoint()
         zone = max(1, min(60, int((point.x() + 180) // 6) + 1))
-        epsg = (32600 if point.y() >= 0 else 32700) + zone
+        return (32600 if point.y() >= 0 else 32700) + zone
+
+    def projected_area(self):
+        epsg = self._metric_epsg()
         geometry = QgsGeometry(self.prepared.geometry)
-        geometry.transform(QgsCoordinateTransform(
-            QgsCoordinateReferenceSystem("EPSG:4326"),
-            QgsCoordinateReferenceSystem(f"EPSG:{epsg}"),
-            QgsProject.instance().transformContext()
-        ))
+        geometry.transform(self._metric_transform())
         box = geometry.boundingBox()
         box.grow(BUFFER_METRES)
         return (
@@ -1055,6 +1239,8 @@ class SentinelTimelinePlugin:
         try:
             selected = self.dock.current_result()
             composition = self.dock.download_product.currentData()
+            if not self._confirm_large_download(resolution):
+                return
             self._start_download(
                 output, resolution, selected,
                 lambda path: self.download_finished(
@@ -1064,12 +1250,31 @@ class SentinelTimelinePlugin:
         except Exception as error:
             self.show_error(error)
 
+    def _confirm_large_download(self, resolution, scenes=1):
+        if not self.prepared:
+            raise UserError("Selecione os polígonos e uma imagem.")
+        _bbox, _crs, windows = self.area_plan(resolution)
+        hectares = windows_hectares(windows, resolution)
+        if hectares < LARGE_DOWNLOAD_HECTARES:
+            return True
+        amount = f"{hectares:,.0f}".replace(",", ".")
+        suffix = f" por cena, em {scenes} cenas" if scenes > 1 else ""
+        choice = QMessageBox.question(
+            self.iface.mainWindow(), "Sentinel Timeline",
+            f"O download cobre {amount} ha{suffix}. Pode demorar e ocupar "
+            "bastante espaço. Deseja continuar?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return choice == QMessageBox.StandardButton.Yes
+
     def _start_download(
         self, output, resolution, selected, on_success, composition=None,
         progress_callback=None,
     ):
         composition = composition or self.dock.download_product.currentData()
-        geometry, bbox, crs = self.projected_area()
+        geometry, _bbox, _crs = self.projected_area()
+        bbox, crs, windows = self.area_plan(resolution)
         start, end = self.window(selected)
         if selected.get("provider") == "earth_search":
             runner = EarthSearchRasterRunner(selected["scenes"])
@@ -1082,7 +1287,9 @@ class SentinelTimelinePlugin:
             runner, geometry=geometry, clip_geometry=self.prepared.geojson,
             bbox=bbox, crs=crs, start=start, end=end, output=output,
             resolution=resolution,
-            composition=composition,
+            composition=composition, windows=windows,
+            cloud_mask=self.dock.mask_clouds.isChecked(),
+            include_snow=self._snow_is_cloud(),
             tracker=self.tracker, request_id=request_id,
             on_success=on_success, on_error=self.task_error,
         )
@@ -1095,10 +1302,15 @@ class SentinelTimelinePlugin:
         try:
             selected = self.dock.current_result()
             if not self.prepared or not selected:
-                raise ValueError("Selecione os polígonos e uma imagem.")
+                raise UserError("Selecione os polígonos e uma imagem.")
+            if not self._confirm_large_download(10):
+                return
+            mask = mask_description(
+                self.dock.mask_clouds.isChecked(), self._snow_is_cloud())
             self._start_download(
                 output, 10, selected,
-                lambda path: self.analysis_download_finished(path, selected),
+                lambda path: self.analysis_download_finished(
+                    path, {**selected, "cloud_mask": mask}),
                 composition="analysis",
             )
         except Exception as error:
@@ -1124,6 +1336,9 @@ class SentinelTimelinePlugin:
         try:
             composition = self.dock.download_product.currentData()
             resolution = native_resolution(composition)
+            if not self._confirm_large_download(
+                    resolution, len(self.dock.items)):
+                return
             self._batch_queue = list(self.dock.items)
             self._batch_directory = Path(directory)
             self._batch_composition = composition
@@ -1252,13 +1467,15 @@ class SentinelTimelinePlugin:
                 or not raster.customProperty(
                     "sentinel_timeline/analysis", False)
             ):
-                raise ValueError(
+                raise UserError(
                     "Selecione um produto B04+B08+NDVI baixado pelo plugin.")
             features = list(polygons.selectedFeatures()) if polygons else []
             if not features:
-                raise ValueError("Selecione pelo menos um polígono.")
+                raise UserError("Selecione pelo menos um polígono.")
             feature_total = len(features)
-            selected = self.dock.current_result() or {}
+            # The product knows its own date; the Timeline may show another one.
+            provenance = self._product_metadata(raster)
+            decimal_comma = self.dock.decimal_comma.isChecked()
             transform = QgsCoordinateTransform(
                 polygons.crs(), raster.crs(),
                 QgsProject.instance().transformContext())
@@ -1284,11 +1501,12 @@ class SentinelTimelinePlugin:
             source_fields = [field.name() for field in polygons.fields()]
             header = [
                 *source_fields, "geometry_wkt", "geometry_crs",
-                "acq_date", "cloud_pct",
+                "acq_date", "cloud_pct", "area_cloud_pct", "cloud_mask",
                 *(name for name, _statistic in statistic_fields),
                 "valid_pct",
             ]
-            with Path(output).open(
+            partial = Path(output).with_name(Path(output).name + ".partial")
+            with partial.open(
                 "w", encoding="utf-8-sig", newline=""
             ) as stream:
                 writer = csv.DictWriter(
@@ -1317,27 +1535,95 @@ class SentinelTimelinePlugin:
                     row.update({
                         "geometry_wkt": feature.geometry().asWkt(),
                         "geometry_crs": polygons.crs().authid(),
-                        "acq_date": str(selected.get("datetime") or ""),
-                        "cloud_pct": selected.get("cloud_cover"),
+                        "acq_date": provenance["ACQUISITION_DATETIME"],
+                        "cloud_pct": provenance["SCENE_CLOUD_COVER_PERCENT"],
+                        "area_cloud_pct": provenance["AREA_CLOUD_COVER_PERCENT"],
+                        "cloud_mask": provenance["CLOUD_MASK"],
                         "valid_pct": min(100.0, 100.0 * valid / expected),
                     })
                     row.update({
                         name: values.get(statistic)
                         for name, statistic in statistic_fields
                     })
-                    writer.writerow(row)
+                    writer.writerow(csv_row(row, decimal_comma))
                     self.dock.set_progress(
                         100 * feature_index / feature_total,
                         f"Calculando polígono {feature_index} de {feature_total}…",
                     )
+            os.replace(partial, output)
             self.dock.set_busy(False,
                                f"Estatísticas exportadas para {output}")
         except InterruptedError:
-            Path(output).unlink(missing_ok=True)
+            self._discard_file(f"{output}.partial")
             self.dock.set_busy(False, "Operação cancelada.")
         except Exception as error:
+            self._discard_file(f"{output}.partial")
             self.dock.set_busy(False)
             self.show_error(error)
+
+    @staticmethod
+    def _product_metadata(raster):
+        """Provenance saved in the layer, or inside the GeoTIFF itself."""
+        embedded = RasterService.read_metadata(raster.source())
+        result = {}
+        for key in (
+            "ACQUISITION_DATETIME", "SCENE_CLOUD_COVER_PERCENT",
+            "AREA_CLOUD_COVER_PERCENT", "CLOUD_MASK",
+        ):
+            value = raster.customProperty(
+                f"sentinel_timeline/metadata/{key.lower()}")
+            value = value if value not in (None, "") else embedded.get(key)
+            text = "" if value in (None, "UNKNOWN") else str(value)
+            if key.endswith("PERCENT") and text:
+                result[key] = float(text)
+            else:
+                result[key] = text
+        return result
+
+    def ndvi_chart(self):
+        """Measure NDVI of each polygon on every listed date."""
+        try:
+            if not self.prepared or not self.dock.items:
+                raise UserError("Busque as imagens antes de gerar o gráfico.")
+            acquisitions = [
+                {"datetime": item["datetime"], "scenes": item["scenes"]}
+                for item in self.dock.items
+                if item.get("provider") == "earth_search"
+            ]
+            if not acquisitions:
+                raise UserError(
+                    "O gráfico usa as imagens do Earth Search. Refaça a busca "
+                    "com essa fonte.")
+            attributes = [dict(item[0]) for item in self._area_features]
+            task = SearchTask(
+                NdviSeries(self._area_sampler(10)), acquisitions,
+                tracker=self.tracker, request_id=self.tracker.next(),
+                on_success=lambda result: self._ndvi_chart_finished(
+                    result, attributes),
+                on_error=self.task_error,
+            )
+            self.dock.pause()
+            self.start_task(
+                task, f"Medindo o NDVI em {len(acquisitions)} data(s)…")
+        except Exception as error:
+            self.show_error(error)
+
+    def _ndvi_chart_finished(self, result, attributes):
+        if not any(value for row in result["rows"] for value in row["values"]):
+            self.dock.set_busy(False)
+            self.show_error(UserError(
+                "Nenhuma data tem pixels sem nuvem dentro dos polígonos."))
+            return
+        dialog = NdviChartDialog(
+            result["rows"], attributes, self.dock.decimal_comma.isChecked(),
+            self.iface.mainWindow())
+        self._chart_dialogs = [d for d in self._chart_dialogs if d.isVisible()]
+        self._chart_dialogs.append(dialog)
+        dialog.show()
+        failures = result["failures"]
+        note = f" {failures} data(s) não puderam ser lidas." if failures else ""
+        self.dock.set_busy(
+            False, f"NDVI medido em {len(result['rows'])} data(s).{note}")
 
     def start_task(self, task, message, progress_callback=None):
         self.tasks.append(task)
@@ -1346,7 +1632,13 @@ class SentinelTimelinePlugin:
         task.progressChanged.connect(
             lambda value, current=task, update=callback:
             self._publish_task_progress(current, update, value))
+        # QGIS deletes finished tasks; keeping them would break later cancels.
+        for ended in (task.taskCompleted, task.taskTerminated):
+            ended.connect(lambda current=task: self._forget_task(current))
         QgsApplication.taskManager().addTask(task)
+
+    def _forget_task(self, task):
+        self.tasks = [item for item in self.tasks if item is not task]
 
     def _publish_task_progress(self, task, callback, value):
         tracker = getattr(task, "tracker", None)
@@ -1364,15 +1656,20 @@ class SentinelTimelinePlugin:
         self._catalog_search_generation += 1
         self.tracker.invalidate()
         self._cancel_stac_replies()
-        for task in self.tasks:
-            task.cancel()
+        for task in list(self.tasks):
+            try:
+                task.cancel()
+            except RuntimeError:  # already deleted by the QGIS task manager
+                self._forget_task(task)
         self._batch_active = False
         if self.dock:
             self.dock.set_busy(False, "Operação cancelada.")
 
     def clear_cache(self):
-        self.cache.clear()
-        self.dock.status.setText("Cache limpo.")
+        in_use = self.cache.clear()
+        self.dock.status.setText(
+            "Cache limpo." if not in_use else
+            f"Cache limpo, exceto {in_use} arquivo(s) abertos no projeto.")
 
     def task_error(self, error):
         self.dock.pause()
